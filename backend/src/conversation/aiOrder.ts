@@ -332,6 +332,8 @@ function systemPrompt(catalogText: string) {
     "- Número do cardápio: o campo cardápio#NN no sabor é o código impresso. NUNCA use o índice pN como se fosse o número (p14 ≠ cardápio#14). Escolha o pN cuja linha tem cardápio#NN.",
     "- '12', '01', 'pizza 12', 'nº 28', 'sabor 05', '12 e 15', '12/15', 'metade 01 e metade 05' → 1 sabor por número (pN da linha cardápio#NN).",
     "- '14 casa das pizzas', '14 - Casa das Pizzas', 'metade 14 casa das pizzas' = UM único flavor (número + nome do mesmo item). Nunca 2 flavors para o mesmo produto.",
+    "- ORDINAL ≠ cardápio: 'a 2', 'a 3', 'o 1', 'e a 3 tamanho G' são contagem/ordem do pedido, NÃO sabores. 'e a 3 tamanho G, sabor quatro queijos e lombinho' = UMA pizza G de quatro queijos + lombinho (ignore o 3 como cardápio#03).",
+    "- Só trate número como cardápio com 'pizza N', 'sabor N', 'nº N' ou número isolado de sabor — nunca o artigo 'a/o N' sozinho.",
     "- Se o cliente citar um número que NÃO existe no cardápio, coloque o número em not_found (ex.: '99').",
     "- NUNCA monte UMA pizza com sabores salgados E doces juntos (ex.: meia calabresa meia chocolate, 05 e 28). Se o cliente pedir isso, pergunte em 'question' que não dá para misturar salgada e doce na mesma pizza — peça só salgados, só doces, ou duas pizzas separadas.",
     "- Respeite o limite de sabores do tamanho. Se o cliente passar do limite, pergunte em 'question'.",
@@ -340,6 +342,7 @@ function systemPrompt(catalogText: string) {
     "- Aceite erros de digitação e nomes aproximados (ex.: 'frango c/ catupiry' = sabor com frango e catupiry; 'coca zero 1l' = Coca-Cola Zero 1L; 'creme cheese' / 'creme chesse' = o sabor do cardápio).",
     "- Nunca coloque em not_found um sabor que existe no cardápio com grafia parecida. Use o código pN e o trecho do cliente em flavor_terms.",
     "- Borda só quando o cliente pedir (ex.: 'borda de catupiry', 'com borda', 'borda'). O tipo da borda (salgada/doce) SEGUE o tipo dos sabores da pizza: NUNCA pergunte 'borda salgada ou doce'.",
+    "- 'borda de cheddar' / 'com borda de cheddar' é SÓ a borda. NUNCA use 'cheddar' da borda como sabor (ex.: Nord cheddar). Só use Nord cheddar se o cliente pedir o sabor pelo nome ('nord cheddar', 'nord').",
     "- 'Com borda'/'borda' sem sabor: use a BORDA PADRÃO do cardápio para o tipo da pizza (salgada→borda salgada, doce→borda doce), sem perguntar. Se não houver borda padrão, pergunte só o SABOR da borda (ex.: Catupiry ou Cheddar), nunca salgada/doce.",
     "- 'sem borda' / 'sem recheio na borda': crust=null. O sistema marca Sem borda no pedido — não pergunte borda.",
     "- 'borda pra retirar' / 'com borda, vou buscar' = crust + fulfillment=pickup (retirada). Não é pergunta de tipo de borda.",
@@ -657,6 +660,22 @@ function userSaidNoCrust(turns: AiTurn[]) {
  * Cliente pediu borda sem sabor: aplica a padrão do tipo da pizza.
  * Nunca deixa a IA perguntar "borda salgada ou doce".
  */
+function namedCrustKeyFromSaid(catalog: Catalog, kind: "salgada" | "doce" | null | undefined, said: string) {
+  const match = said.match(
+    /\b(?:bordas?(?:\s+recheadas?)?(?:\s+de)?|com\s+bordas?(?:\s+de)?)\s+(cheddar|chedar|cheder|cheddaar|catupiry|catupiri|chocolate)\b/,
+  );
+  if (!match) return null;
+  const flavor = match[1]!;
+  const entries = [...catalog.crusts.entries()].filter(([, crust]) => !kind || crust.pizzaKind === kind);
+  const found = entries.find(([, crust]) => {
+    const name = normalize(crust.name);
+    if (/ched/.test(flavor)) return /ched/.test(name);
+    if (/catupir/.test(flavor)) return /catupir/.test(name);
+    return name.includes(flavor);
+  });
+  return found?.[0] ?? null;
+}
+
 function applyDefaultCrust(result: AiResult, catalog: Catalog, turns: AiTurn[]) {
   if (userSaidNoCrust(turns)) return;
   const said = normalize(
@@ -665,12 +684,18 @@ function applyDefaultCrust(result: AiResult, catalog: Catalog, turns: AiTurn[]) 
       .map(turn => turn.content)
       .join("\n"),
   );
-  const wantsCrust = /\bborda\b/.test(said);
+  const wantsCrust = /\bbordas?\b/.test(said);
   if (!wantsCrust) return;
 
   for (const item of result.items) {
-    if (item.kind !== "pizza" || item.crust) continue;
+    if (item.kind !== "pizza") continue;
     const kind = pizzaKindFromItem(item, catalog);
+    const named = namedCrustKeyFromSaid(catalog, kind, said);
+    if (named) {
+      item.crust = named;
+      continue;
+    }
+    if (item.crust) continue;
     const key = defaultCrustKey(catalog, kind);
     if (key) item.crust = key;
   }
@@ -757,12 +782,13 @@ type FlavorChoice = { term: string; products: Product[] };
 type FlavorResolution =
   | { product: Product }
   | { choice: FlavorChoice }
-  | { missingCode: number };
+  | { missingCode: number }
+  | { skip: true };
 
 type MenuCodeParse = { code: number; rest: string };
 
 /**
- * Extrai nº do cardápio. Nunca interpreta chave interna pN.
+ * Extrai nº do cardápio. Nunca interpreta chave interna pN nem ordinal "a 3".
  * Aceita: "12", "01", "pizza 12", "nº 28", "14 casa das pizzas", "14 - Casa das Pizzas".
  */
 function parseMenuCodeParts(term: string): MenuCodeParse | null {
@@ -774,6 +800,9 @@ function parseMenuCodeParts(term: string): MenuCodeParse | null {
     .replace(/\s+/g, " ")
     .trim();
   if (!text) return null;
+
+  // "a 3", "o 2" = ordinal do pedido, não cardápio.
+  if (/^(?:a|o|as|os)\s+0*[1-9]\d{0,2}$/.test(text)) return null;
 
   const prefixedAlone = text.match(
     /^(?:pizza|sabor|n|no|nr|num|numero)\s*0*([1-9]\d{0,2})$/,
@@ -792,6 +821,77 @@ function parseMenuCodeParts(term: string): MenuCodeParse | null {
   if (leading) return { code: Number(leading[1]), rest: leading[2].trim() };
 
   return null;
+}
+
+/**
+ * Reescreve ordinais ("e a 3 tamanho G") para a IA não confundir com cardápio#03.
+ * Mantém "pizza 2" / "sabor 05" como código do cardápio.
+ */
+function neutralizeOrdinalsForAi(text: string) {
+  return text
+    .replace(/\b(a|o)\s+pizza\s+(\d{1,3})\b/gi, "pizza $2")
+    .replace(
+      /\b(e\s+)?(a|o)\s+(\d{1,3})\s+(tamanho|tam\.?|sabor)\b/gi,
+      "$1outra pizza $4",
+    );
+}
+
+function prepareTurnsForAi(turns: AiTurn[]): AiTurn[] {
+  return turns.map(turn =>
+    turn.role === "user"
+      ? { ...turn, content: neutralizeOrdinalsForAi(turn.content) }
+      : turn,
+  );
+}
+
+/** Códigos que só aparecem como ordinal "a N" no texto do cliente (não "pizza N"). */
+function ordinalOnlyMenuCodes(said: string): Set<number> {
+  const text = normalize(said);
+  const ordinals = new Set<number>();
+  const re = /(?:^|[\s,;])(?:a|o|as|os)\s+0*([1-9]\d{0,2})\b/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    ordinals.add(Number(match[1]));
+  }
+  for (const code of [...ordinals]) {
+    const asMenu = new RegExp(
+      `\\b(?:pizza|sabor|n|no|nr|num|numero|cardapio)\\s*0*${code}\\b`,
+    );
+    if (asMenu.test(text)) ordinals.delete(code);
+  }
+  return ordinals;
+}
+
+/**
+ * Remove pizza fantasma criada só porque a IA leu "a 3" como cardápio#03,
+ * quando o sabor real veio em "sabor …" noutra pizza.
+ */
+function dropOrdinalPhantomPizzas(result: AiResult, catalog: Catalog, turns: AiTurn[]) {
+  const said = normalize(
+    turns
+      .filter(turn => turn.role === "user")
+      .map(turn => turn.content)
+      .join("\n"),
+  );
+  const ordinals = ordinalOnlyMenuCodes(said);
+  if (!ordinals.size) return;
+
+  const pizzas = result.items.filter(item => item.kind === "pizza");
+  if (pizzas.length < 2) return;
+
+  result.items = result.items.filter(item => {
+    if (item.kind !== "pizza") return true;
+    if (item.flavors.length !== 1) return true;
+    const product = catalog.pizzas.get(item.flavors[0]!);
+    const code = product?.menuCode;
+    if (code == null || !ordinals.has(code)) return true;
+    // Só remove se o termo também não traz nome de sabor junto.
+    const term = normalize(item.flavor_terms?.[0] ?? "");
+    if (term && !/^\d{1,3}$/.test(term) && !/^(?:a|o)\s+\d{1,3}$/.test(term) && !/^pizza\s+\d{1,3}$/.test(term)) {
+      return true;
+    }
+    return false;
+  });
 }
 
 function parseMenuCodeTerm(term: string): number | null {
@@ -859,8 +959,32 @@ function matchFlavorsByName(term: string, catalog: Pick<Catalog, "pizzas">) {
   });
 }
 
+/** "cheddar"/"catupiry" sozinhos são borda, não sabor — salvo se o termo trouxer o nome completo. */
+function isBareCrustFlavorTerm(term: string) {
+  const tokens = termTokens(term);
+  if (!tokens.length) return false;
+  const crustish = tokens.every(token =>
+    /^(cheddar|chedar|cheder|cheddaar|catupiry|catupiri)$/.test(token),
+  );
+  return crustish && !/\bnord\b/.test(normalize(term));
+}
+
+function stripCrustPhrases(text: string) {
+  return normalize(text)
+    .replace(
+      /\b(?:com\s+)?bordas?(?:\s+recheadas?)?(?:\s+de)?\s+(?:cheddar|chedar|cheder|cheddaar|catupiry|catupiri|chocolate)\b/g,
+      " ",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function flavorCandidates(term: string, catalog: Pick<Catalog, "pizzas">) {
-  const parsed = parseMenuCodeParts(term);
+  // "borda de cheddar" / "cheddar" da borda não pode casar com Nord cheddar.
+  const stripped = stripCrustPhrases(term);
+  if (!stripped || isBareCrustFlavorTerm(term) || isBareCrustFlavorTerm(stripped)) return [] as Product[];
+
+  const parsed = parseMenuCodeParts(stripped);
   if (parsed) {
     const byCode = findPizzaByMenuCode(parsed.code, catalog);
     if (byCode) {
@@ -875,7 +999,44 @@ function flavorCandidates(term: string, catalog: Pick<Catalog, "pizzas">) {
     return [] as Product[];
   }
 
-  return matchFlavorsByName(term, catalog);
+  return matchFlavorsByName(stripped, catalog);
+}
+
+/** Remove pizza/sabor fantasma criado a partir de "cheddar" da borda (ex.: Nord cheddar). */
+function dropCrustPhantomPizzas(result: AiResult, catalog: Catalog, turns: AiTurn[]) {
+  const said = normalize(
+    turns
+      .filter(turn => turn.role === "user")
+      .map(turn => turn.content)
+      .join("\n"),
+  );
+  if (!/\bbordas?\b/.test(said)) return;
+  const withoutCrust = stripCrustPhrases(said);
+  const askedNord = /\bnord(\s+cheddar)?\b/.test(withoutCrust);
+  if (askedNord) return;
+
+  for (const item of result.items) {
+    if (item.kind !== "pizza") continue;
+    const keep: string[] = [];
+    const keepTerms: string[] = [];
+    item.flavors.forEach((key, index) => {
+      const product = catalog.pizzas.get(key);
+      const term = item.flavor_terms?.[index] ?? "";
+      const isNord = product ? /\bnord\s*cheddar\b/.test(normalize(product.name)) : false;
+      if (isNord && (isBareCrustFlavorTerm(term) || /\bcheddar\b/.test(normalize(term)) || !term)) {
+        return;
+      }
+      keep.push(key);
+      keepTerms.push(term);
+    });
+    item.flavors = keep;
+    if (item.flavor_terms) item.flavor_terms = keepTerms;
+  }
+  result.items = result.items.filter(item => item.kind !== "pizza" || item.flavors.length > 0);
+  result.not_found = (result.not_found ?? []).filter(item => {
+    const plain = normalize(item);
+    return !isBareCrustFlavorTerm(item) && !/\bbordas?\b/.test(plain);
+  });
 }
 
 /**
@@ -890,7 +1051,11 @@ function resolveFlavor(term: string, guess: Product, catalog: Pick<Catalog, "piz
 
   const candidates = flavorCandidates(term, catalog);
   if (candidates.length === 1) return { product: candidates[0] };
-  if (!candidates.length) return { product: guess };
+  if (!candidates.length) {
+    // "cheddar" da borda não vira Nord cheddar pelo palpite da IA.
+    if (isBareCrustFlavorTerm(term)) return { skip: true };
+    return { product: guess };
+  }
 
   // Cliente já escolheu numa lista anterior: aceita o sabor se ele estava entre os listados.
   const chosenName = cleanFlavorName(guess.name);
@@ -1127,6 +1292,7 @@ function toCartItems(result: AiResult, catalog: Catalog, turns: AiTurn[] = []) {
               return null;
             })();
         if (!outcome) return;
+        if ("skip" in outcome) return;
         if ("missingCode" in outcome) {
           missingCodes.push(outcome.missingCode);
           return;
@@ -1286,13 +1452,14 @@ export async function interpretOrder(turns: AiTurn[]): Promise<AiOrderOutcome> {
     return { status: "error", message: error instanceof Error ? error.message : "Falha ao carregar o cardápio." };
   }
 
+  const aiTurns = prepareTurnsForAi(turns);
   let result: AiResult;
   try {
     result = await chatJson<AiResult>({
       schemaName: "pedido",
       schema: SCHEMA as unknown as Record<string, unknown>,
       metadata: { flow: "v2-order" },
-      messages: [{ role: "system", content: systemPrompt(catalog.text) }, ...turns],
+      messages: [{ role: "system", content: systemPrompt(catalog.text) }, ...aiTurns],
     });
   } catch (error) {
     console.error("[ai-order] falha na OpenAI:", error instanceof Error ? error.message : error);
@@ -1306,6 +1473,8 @@ export async function interpretOrder(turns: AiTurn[]): Promise<AiOrderOutcome> {
   resolveMenuCodeFlavors(result, catalog);
   rescueNotFoundFlavors(result, catalog);
   resolveMenuCodeFlavors(result, catalog);
+  dropOrdinalPhantomPizzas(result, catalog, turns);
+  dropCrustPhantomPizzas(result, catalog, turns);
   rescueHouseFlavorFromTurns(result, catalog, storeName, turns);
   if (storeName) dropStoreNameFlavors(result, catalog, storeName);
   applySizeFollowUp(result, catalog, turns);

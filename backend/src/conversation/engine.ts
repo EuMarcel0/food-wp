@@ -378,7 +378,7 @@ function isAddonsDoneText(text: string) {
     .trim();
   if (!plain) return false;
   if (/^(n|nao|no|nn|nop|nope)\b/.test(plain)) return true;
-  return /^(pronto|seguir|segue|sigo|pode seguir|continuar|continua|pular|pula|nenhum|nenhuma|nada|sem adicional|sem adicionais|sem|so isso|so|somente isso|apenas isso|e so|e isso|finalizar|terminar|ta bom|ta bom assim|ja ta bom|ja esta bom|esta bom|chega|basta)$/.test(
+  return /^(pronto|seguir|segue|sigo|pode seguir|continuar|continua|pular|pula|nenhum|nenhuma|nada|sem adicional|sem adicionais|sem|so isso|so isso mesmo|so|somente isso|apenas isso|mais nada|nada mais|e so|e isso|finalizar|terminar|ta bom|ta bom assim|ja ta bom|ja esta bom|esta bom|chega|basta)$/.test(
     plain
   );
 }
@@ -588,6 +588,7 @@ function isSkipCrust(incoming: string, normalized: string) {
   if (["n", "nao", "no", "nn", "nop", "nope"].includes(first)) return true;
   if (["pular", "pula", "nenhuma", "nenhum", "nada", "dispenso"].includes(compact)) return true;
   if (compact === "sem" || compact.startsWith("sem borda") || compact === "sem recheio") return true;
+  if (/^sem(\s+borda)?(\s+(em|pra|para))?\s+todas?\b/.test(compact)) return true;
   return /nao (quero|precisa|obrigad)/.test(compact);
 }
 
@@ -743,11 +744,21 @@ function cleanCrustReply(text: string) {
   return normalize(text)
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(
-      /\b(quero|queria|pode|ser|uma|um|a|o|de|da|do|com|borda|recheada|recheio|por|favor|pf|pfv|coloca|coloque|bota|botar|porfa)\b/gu,
+      /\b(quero|queria|pode|ser|uma|um|a|o|de|da|do|com|borda|bordas|recheada|recheio|por|favor|pf|pfv|coloca|coloque|bota|botar|porfa|adicionar|adiciona|adicione|todas?|todos|ambas?|em|pra|para|nas|nos|nele|neles)\b/gu,
       " "
     )
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function wantsCrustOnAll(text: string) {
+  const said = normalize(text);
+  return /\b(todas?|todos|ambas?)\b/.test(said) || /\bem todas\b|\bpra todas\b|\bpara todas\b/.test(said);
+}
+
+function crustAskItemLabel(item: CartItem) {
+  const name = item.name.replace(/\s+—\s+R\$.*$/i, "").trim();
+  return `${item.quantity > 1 ? `${item.quantity}x ` : ""}${name}`;
 }
 
 function crustAliasNeedles(needle: string) {
@@ -1194,7 +1205,7 @@ async function resumeCurrentStep(
         return;
       }
       await sendHintIfNeeded();
-      await askAiCrust(to, target.item, target.crusts);
+      await askAiCrust(to, target.item, target.crusts, needing.length);
       return;
     }
     case "awaiting_ai_change":
@@ -1349,10 +1360,19 @@ function joinCrustChoices(crusts: Crust[]) {
 }
 
 /** v2: pergunta borda quando o pedido digitado não trouxe. */
-async function askAiCrust(to: string, _item: CartItem, crusts: Crust[]) {
-  const lines = [`Qual borda deseja?`, `${joinCrustChoices(crusts)}?`];
+async function askAiCrust(to: string, item: CartItem, crusts: Crust[], pendingCount = 1) {
+  const label = crustAskItemLabel(item);
+  const lines = [
+    pendingCount > 1
+      ? `Qual borda deseja para a pizza *${label}*?`
+      : `Qual borda deseja para *${label}*?`,
+    `${joinCrustChoices(crusts)}?`,
+  ];
   const allFree = crusts.every(crust => !crust.addsPrice || crust.price <= 0);
   if (allFree) lines.push("Lembrando que a borda é *grátis*.");
+  if (pendingCount > 1) {
+    lines.push("Dica: pode responder *Cheddar em todas* (ou Catupiry/sem) para aplicar nas pizzas que faltam.");
+  }
   await sendText(to, lines.join("\n"));
 }
 
@@ -1814,6 +1834,38 @@ function wantsAnotherOrder(text: string) {
     /\b(quero|queria|gostaria de|vou|posso)\s+pedir\b/,
     /\besqueci\s+de\s+pedir\b/
   ].some(pattern => pattern.test(plain));
+}
+
+function wantsMenuOrGreeting(text: string) {
+  const plain = normalize(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain) return false;
+  if (GREETING_ONLY.test(plain)) return true;
+  return /\b(cardapio|menu)\b/.test(plain);
+}
+
+function looksLikeNewOrderText(text: string) {
+  const plain = normalize(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain || plain.length < 4) return false;
+  return /\b(pizzas?|familia|grande|media|pequena|broto|sabor|sabores|borda|coca|refri|refrigerante|guarana)\b/.test(
+    plain,
+  );
+}
+
+/** Pedido aceito há muitas horas não deve travar um atendimento novo. */
+function isStaleOpenOrder(order: { createdAt?: string | null }) {
+  const created = order.createdAt ? Date.parse(order.createdAt) : NaN;
+  if (!Number.isFinite(created)) return false;
+  return Date.now() - created > 12 * 60 * 60 * 1000;
+}
+
+async function shouldStartNewFlowDespiteOpenOrder(text: string) {
+  return wantsAnotherOrder(text) || wantsMenuOrGreeting(text) || looksLikeNewOrderText(text);
 }
 
 const WA_LIST_MAX_ROWS = 10;
@@ -2927,7 +2979,20 @@ function asksStoreHours(text: string) {
 }
 
 function cartKey(items: CartItem[]) {
-  return JSON.stringify(items.map(item => [item.productId, item.name, item.quantity, item.unitPriceCents]));
+  return JSON.stringify(
+    items.map(item => [
+      item.productId,
+      item.name,
+      item.quantity,
+      item.unitPriceCents,
+      item.notes ?? "",
+      (item.extras ?? []).map(extra => [
+        extra.groupId,
+        extra.skipped ?? false,
+        extra.options.map(option => option.id),
+      ]),
+    ]),
+  );
 }
 
 function isKeepOrderText(text: string) {
@@ -2935,7 +3000,7 @@ function isKeepOrderText(text: string) {
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return /^(nao|n|nada|nenhum|nenhuma|deixa|deixa assim|deixa como esta|esquece|esquece isso|pode seguir|seguir|segue|continuar|ta bom|ta bom assim|nao precisa|mantem|manter|mantenha|nao vou trocar nada|nao quero trocar nada|nao vou mudar nada|nao quero mudar nada|nao vou alterar nada|sem alteracao)$/.test(
+  return /^(nao|n|nada|nenhum|nenhuma|deixa|deixa assim|deixa como esta|esquece|esquece isso|pode seguir|seguir|segue|continuar|ta bom|ta bom assim|nao precisa|mantem|manter|mantenha|nao vou trocar nada|nao quero trocar nada|nao vou mudar nada|nao quero mudar nada|nao vou alterar nada|sem alteracao|so isso|so isso mesmo|somente isso|apenas isso|mais nada|nada mais|e so|e isso|pronto|finalizar)$/.test(
     plain
   );
 }
@@ -3166,6 +3231,17 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
       await resumeAfterAiChange(ctx, "📝 Anotei sua observação!");
       return;
     }
+    if (isKeepOrderText(text)) {
+      await resumeAfterAiChange(ctx, "👍 Ok, seu pedido continua igual.");
+      return;
+    }
+    // Borda na edição: aplica direto no carrinho (a IA às vezes não muda o cartKey).
+    if (await applyCrustEditFromText(ctx, text)) {
+      ctx.aiTurns = appendAiTurn(ctx.aiTurns, { role: "user", content: text });
+      ctx.aiTurns = appendAiTurn(ctx.aiTurns, { role: "assistant", content: `Pedido montado:\n${renderCart(ctx)}` });
+      await resumeAfterAiChange(ctx, "✏️ *Pedido atualizado!*");
+      return;
+    }
     const before = cartKey(ctx.cart);
     ctx.aiTurns = appendAiTurn(ctx.aiTurns, { role: "user", content: text });
     const outcome = await interpretOrder(ctx.aiTurns);
@@ -3193,6 +3269,10 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
           await resumeAfterAiChange(ctx, "📝 Anotei sua observação!");
           return;
         }
+      }
+      if (isKeepOrderText(text)) {
+        await resumeAfterAiChange(ctx, "👍 Ok, seu pedido continua igual.");
+        return;
       }
       const reply = [outcome.answer, notFoundLine, outcome.status === "question" ? outcome.question : AI_CHANGE_PROMPT]
         .filter(Boolean)
@@ -3348,6 +3428,35 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
     item.unitPriceCents = unitPriceCents(product, extras);
   }
 
+  /** Edição: "com borda de cheddar" / "tira a borda" aplica nas pizzas do carrinho. */
+  async function applyCrustEditFromText(ctx: ConversationContext, text: string) {
+    const plain = normalize(text);
+    const shortCrustPick =
+      plain.length <= 40 && /^(com |a |de )?(borda |bordas )?(de )?(cheddar|chedar|cheder|catupiry|catupiri)\b/.test(plain);
+    if (!/\bbordas?\b/.test(plain) && !shortCrustPick) return false;
+    const allCrusts = await listCrusts();
+    const remove = /\b(sem borda|tira a borda|tirar a borda|remove a borda|remover a borda)\b/.test(plain);
+    let changed = false;
+    for (const item of ctx.cart) {
+      const product = await getProduct(item.productId);
+      if (!product?.crustsEnabled) continue;
+      const crusts = crustsForPizza(product, allCrusts);
+      if (!crusts.length) continue;
+      if (remove) {
+        item.extras = skipCartCrust(item.extras);
+        refreshCartItem(item, product);
+        changed = true;
+        continue;
+      }
+      const crust = matchCrustByText(crusts, text);
+      if (!crust) continue;
+      item.extras = setDraftCrust(item.extras ?? [], crust);
+      refreshCartItem(item, product);
+      changed = true;
+    }
+    return changed;
+  }
+
   /** v2: após decidir borda de um item, pergunta a próxima pizza sem borda ou segue para adicionais. */
   async function advanceAfterAiCrust(ctx: ConversationContext, intro?: string) {
     const needing = await aiCrustItems(ctx);
@@ -3358,7 +3467,7 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
         await sendText(input.from, [intro, "", "🛒 *Seu carrinho*", "", renderCart(ctx)].join("\n"));
       }
       await persist("awaiting_ai_crust", ctx);
-      await askAiCrust(input.from, needing[0].item, needing[0].crusts);
+      await askAiCrust(input.from, needing[0].item, needing[0].crusts, needing.length);
       return;
     }
     ctx.aiExtraPhase = "addon_ask";
@@ -3386,7 +3495,7 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
           ctx.aiStepIndex = needing[0].index;
           await showCart();
           await persist("awaiting_ai_crust", ctx);
-          await askAiCrust(input.from, needing[0].item, needing[0].crusts);
+          await askAiCrust(input.from, needing[0].item, needing[0].crusts, needing.length);
           return;
         }
         ctx.aiExtraPhase = "addon_ask";
@@ -3589,7 +3698,11 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
     const plain = normalize(text)
       .replace(/[!?.,]+$/g, "")
       .trim();
-    const looksLikeOrder = text.length >= 8 && !GREETING_ONLY.test(plain) && !isCustomerAck(text, plain);
+    const looksLikeOrder =
+      text.length >= 8 &&
+      !GREETING_ONLY.test(plain) &&
+      !isCustomerAck(text, plain) &&
+      !wantsMenuOrGreeting(text);
     if (!looksLikeOrder) {
       await showWelcomeV2(input.from, store);
       return;
@@ -3644,7 +3757,8 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
       );
     }
     if (isV2(store)) {
-      await startConversationV2(text);
+      const seed = text && looksLikeNewOrderText(text) && !wantsMenuOrGreeting(text) ? text : undefined;
+      await startConversationV2(seed);
       return;
     }
     const next = emptyContext();
@@ -3665,6 +3779,14 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
     if (!wantsCancel) {
       if (!input.replyId && isCustomerAck(input.text, command)) {
         await touchConversation(customer.id);
+        return;
+      }
+      // Saudação/cardápio/novo pedido não ficam presos no "pedido aceito".
+      if (
+        isStaleOpenOrder(latest) ||
+        (!input.replyId && (await shouldStartNewFlowDespiteOpenOrder(input.text)))
+      ) {
+        await sendClosedNoticeOnce(input.from, customer.id, store);
         return;
       }
       await replyOpenOrderStatus(false, { offerNewOrder: false });
@@ -3753,8 +3875,17 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
       await touchConversation(customer.id);
       return;
     }
-    // Pedido em aberto (Aceito/Saiu…): não reinicia o menu — só informa o status.
-    if (await replyOpenOrderStatus()) return;
+    // Pedido em aberto: saudação/cardápio/novo pedido reiniciam; senão informa o status.
+    {
+      const latest = await findLatestOrder(customer.id);
+      if (latest && isOpenOrderStatus(latest.status) && !isStaleOpenOrder(latest)) {
+        if (!input.replyId && (await shouldStartNewFlowDespiteOpenOrder(input.text))) {
+          await startAnotherOrder(input.text);
+          return;
+        }
+        if (await replyOpenOrderStatus()) return;
+      }
+    }
     if (isV2(store)) {
       await startConversationV2(input.replyId ? undefined : input.text);
       return;
@@ -3906,10 +4037,17 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
     }
 
     const text = input.text.trim();
+    const applyToAll = Boolean(text && wantsCrustOnAll(text));
     if (isSkipCrust(incoming, normalized) || (!hasReply && text && isAddonsDoneText(text))) {
-      target.item.extras = skipCartCrust(target.item.extras);
-      refreshCartItem(target.item, target.product);
-      await advanceAfterAiCrust(context);
+      const targets = applyToAll ? needing : [target];
+      for (const entry of targets) {
+        entry.item.extras = skipCartCrust(entry.item.extras);
+        refreshCartItem(entry.item, entry.product);
+      }
+      await advanceAfterAiCrust(
+        context,
+        applyToAll && targets.length > 1 ? "🧀 *Sem borda* em todas as pizzas que faltavam!" : undefined,
+      );
       return;
     }
 
@@ -3935,14 +4073,35 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
       return;
     }
 
-    target.item.extras = setDraftCrust(target.item.extras ?? [], crust);
-    refreshCartItem(target.item, target.product);
-    context.aiTurns = appendAiTurn(context.aiTurns, { role: "user", content: `Borda: ${crust.name}` });
+    // Aplica a mesma borda em todas as pizzas pendentes compatíveis (ex.: "Cheddar em todas").
+    const applyList = applyToAll
+      ? needing.filter(entry => entry.crusts.some(item => item.id === crust.id))
+      : [target];
+    const applied = applyList.length ? applyList : [target];
+    for (const entry of applied) {
+      const matched =
+        entry.crusts.find(item => item.id === crust.id) ??
+        (applyToAll ? matchCrustByText(entry.crusts, text) : undefined) ??
+        crust;
+      if (!matched || !entry.crusts.some(item => item.id === matched.id)) continue;
+      entry.item.extras = setDraftCrust(entry.item.extras ?? [], matched);
+      refreshCartItem(entry.item, entry.product);
+    }
+    context.aiTurns = appendAiTurn(context.aiTurns, {
+      role: "user",
+      content: applyToAll ? `Borda em todas: ${crust.name}` : `Borda: ${crust.name}`,
+    });
     context.aiTurns = appendAiTurn(context.aiTurns, {
       role: "assistant",
       content: `Pedido montado:\n${renderCart(context)}`
     });
-    await advanceAfterAiCrust(context, `🧀 Borda *${crustAskName(crust) || crust.name}* adicionada!`);
+    const crustTitle = crustAskName(crust) || crust.name;
+    await advanceAfterAiCrust(
+      context,
+      applyToAll && applied.length > 1
+        ? `🧀 Borda *${crustTitle}* adicionada em todas as pizzas que faltavam!`
+        : `🧀 Borda *${crustTitle}* adicionada!`,
+    );
     return;
   }
 
@@ -4323,8 +4482,17 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
         return;
       }
     }
-    if (await replyOpenOrderStatus(isCustomerAck(input.text, command))) {
-      return;
+    {
+      const latest = await findLatestOrder(customer.id);
+      if (latest && isOpenOrderStatus(latest.status) && !isStaleOpenOrder(latest)) {
+        if (await shouldStartNewFlowDespiteOpenOrder(input.text)) {
+          await startAnotherOrder(input.text);
+          return;
+        }
+        if (await replyOpenOrderStatus(isCustomerAck(input.text, command))) {
+          return;
+        }
+      }
     }
   }
 
@@ -5369,9 +5537,18 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
     return;
   }
 
-  // Pedido em aberto: qualquer mensagem residual responde o status, sem Bem-vindo.
-  if (await replyOpenOrderStatus(isCustomerAck(input.text, command))) {
-    return;
+  // Pedido em aberto: saudação/cardápio/novo pedido reiniciam; residual informa o status.
+  {
+    const latest = await findLatestOrder(customer.id);
+    if (latest && isOpenOrderStatus(latest.status) && !isStaleOpenOrder(latest)) {
+      if (!hasReply && (await shouldStartNewFlowDespiteOpenOrder(input.text))) {
+        await startAnotherOrder(input.text);
+        return;
+      }
+      if (await replyOpenOrderStatus(isCustomerAck(input.text, command))) {
+        return;
+      }
+    }
   }
 
   // Agradecimento residual: não reinicia.
