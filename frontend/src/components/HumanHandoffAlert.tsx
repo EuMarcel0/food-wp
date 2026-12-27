@@ -23,42 +23,43 @@ export function HumanHandoffAlert() {
     queryFn: ({ pageParam }) =>
       api.conversations(true, {
         limit: pageParam === 0 ? LIVE_LIST_FIRST_PAGE : LIVE_LIST_PAGE_SIZE,
-        offset: pageParam,
+        offset: pageParam
       }),
     initialPageParam: 0,
-    getNextPageParam: (lastPage) =>
-      lastPage.hasMore && lastPage.nextOffset != null ? lastPage.nextOffset : undefined,
+    getNextPageParam: lastPage => (lastPage.hasMore && lastPage.nextOffset != null ? lastPage.nextOffset : undefined),
     refetchInterval: 30_000,
-    networkMode: "always",
+    networkMode: "always"
   });
 
   const humanCount = useMemo(() => {
     const items = flattenLiveConversationPages(liveQuery.data?.pages);
-    return items.filter((item) => item.handoffMode === "human").length;
+    return items.filter(item => item.handoffMode === "human").length;
   }, [liveQuery.data]);
 
   if (humanCount < HUMAN_HANDOFF_ALERT_THRESHOLD) return null;
 
   return (
-    <Alert
-      className="mb-4 shrink-0 [&_.ant-alert-message]:font-semibold"
-      type="warning"
-      showIcon
-      icon={<UserSwitchOutlined />}
-      message={`${humanCount} conversas com o bot pausado`}
-      description={
-        <span>
-          Há {humanCount} clientes em atendimento humano. Devolva ao bot as conversas que já
-          foram resolvidas para o robô voltar a atender.
-        </span>
-      }
-      action={
-        <Link to="/conversas">
-          <Button size="small" type="primary">
-            Ver conversas
-          </Button>
-        </Link>
-      }
-    />
+    <div className="mb-4 shrink-0">
+      <Alert
+        className="[&_.ant-alert-message]:font-semibold"
+        type="warning"
+        showIcon
+        icon={<UserSwitchOutlined />}
+        message={`${humanCount} conversas com o bot pausado`}
+        description={
+          <span>
+            Há {humanCount} clientes em atendimento humano. Devolva ao bot as conversas que já foram resolvidas para o
+            robô voltar a atender.
+          </span>
+        }
+        action={
+          <Link to="/conversas">
+            <Button size="small" type="primary">
+              Ver conversas
+            </Button>
+          </Link>
+        }
+      />
+    </div>
   );
 }

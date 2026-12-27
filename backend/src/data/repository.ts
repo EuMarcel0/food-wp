@@ -1,17 +1,18 @@
 import { flags } from "../config/env.js";
-import { DEFAULT_TIMEZONE, parseBusinessHours } from "../lib/businessHours.js";
+import { DEFAULT_TIMEZONE, localDayKey, parseBusinessHours } from "../lib/businessHours.js";
 import { createOrderCode, recalculateCashChangeForCents } from "../lib/money.js";
-import type {
-  CategoryFilter,
-  OrderFilter,
-  ProductFilter,
+import {
+  parseDateDay,
+  type CategoryFilter,
+  type OrderFilter,
+  type ProductFilter,
 } from "../lib/filters.js";
 import {
   mergeBotInterventions,
   summarizeBotPerformance,
   type BotPerformanceReport,
 } from "../lib/botPerformance.js";
-import { buildOrderStats } from "../lib/orderStats.js";
+import { buildOrderStats, isValidDayKey } from "../lib/orderStats.js";
 import type { PageResult } from "../lib/pagination.js";
 import { getSupabase } from "../lib/supabase.js";
 import { sameWaPhone, waPhoneVariants } from "../lib/phone.js";
@@ -4211,26 +4212,47 @@ async function listBotInterventionsForDay(input: {
   return mergeBotInterventions(orders, conversations);
 }
 
+const ORDER_STATS_PAGE = 1000;
+
 export async function getOrderStats(day?: string) {
   const supabase = getSupabase();
   if (!supabase) return memoryStore.getOrderStats(day);
 
   const store = await getStore();
-  const { data, error } = await supabase
-    .from("orders")
-    .select("status, fulfillment, prep_minutes, created_at");
-  if (error || !data) return memoryStore.getOrderStats(day);
+  const timeZone = store.timezone || DEFAULT_TIMEZONE;
+  const resolvedDay = isValidDayKey(day) ? day : localDayKey(new Date(), timeZone);
+  const createdFrom = parseDateDay(resolvedDay, false);
+  const createdTo = parseDateDay(resolvedDay, true);
+  if (!createdFrom || !createdTo) return memoryStore.getOrderStats(day);
+
+  // PostgREST devolve no máximo 1000 linhas: busca só o dia e pagina se passar disso.
+  const rows: Record<string, unknown>[] = [];
+  for (let offset = 0; ; offset += ORDER_STATS_PAGE) {
+    const { data, error } = await supabase
+      .from("orders")
+      .select("status, fulfillment, prep_minutes, created_at")
+      .gte("created_at", createdFrom)
+      .lte("created_at", createdTo)
+      .order("created_at", { ascending: true })
+      .range(offset, offset + ORDER_STATS_PAGE - 1);
+    if (error || !data) {
+      if (!rows.length) return memoryStore.getOrderStats(day);
+      break;
+    }
+    rows.push(...(data as Record<string, unknown>[]));
+    if (data.length < ORDER_STATS_PAGE) break;
+  }
 
   return buildOrderStats(
-    (data as Record<string, unknown>[]).map((row) => ({
+    rows.map((row) => ({
       status: String(row.status ?? "received"),
       fulfillment: String(row.fulfillment ?? "delivery"),
       prepMinutes:
         row.prep_minutes == null ? null : Number(row.prep_minutes),
       createdAt: String(row.created_at ?? new Date().toISOString()),
     })),
-    store.timezone || DEFAULT_TIMEZONE,
-    day,
+    timeZone,
+    resolvedDay,
   );
 }
 
