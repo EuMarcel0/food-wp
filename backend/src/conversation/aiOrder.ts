@@ -363,6 +363,8 @@ function systemPrompt(catalogText: string) {
     "- Escrita por extenso ou abreviada: 'uma', 'duas', '2x', 'refri', 'refrigerante 2 litros', 'coca lata', 'guaraná 1,5' etc.",
     "- Nomes de sabores com erros ('calabreza', 'frango catupiri', 'portugueza', 'mussarela/muçarela', '4 queijo') = sabor mais parecido do cardápio.",
     "- Se o cliente pedir algo vago de bebida ('um refri') e houver várias opções, pergunte qual em 'question'.",
+    "- Bebida sem embalagem clara ('guaraná', 'coca') ou com 'lt'/'litro' SEM número ('GUARANÁ LITRO', 'lt') NÃO fecha o item. Pergunte a embalagem (ex.: 1 LT, 2 LT ou Lata). Só feche com embalagem explícita: '1L', '1 LT', '1 litro', '2L', '2 litros', 'lata' ou '350ml'.",
+    "- NUNCA acrescente sabor que o cliente não pediu. 'pizza familia nordestina' = pizza INTEIRA Nordestina, um único sabor. Meio a meio só se o cliente citar 2 sabores ('meia', '1/2', 'metade' ou outro sabor pelo nome).",
     "",
     "Sabores citados por ingrediente:",
     "- Sempre coloque a pizza em items com o sabor mais provável, e em flavor_terms o trecho EXATO que o cliente usou para cada sabor (ex.: 'carne seca'). O sistema confere o cardápio e pergunta ao cliente se houver mais de um sabor com aquele termo. Não pergunte isso em 'question'.",
@@ -1263,6 +1265,167 @@ function mergeSinglePizzaSplit(result: AiResult, catalog: Catalog, turns: AiTurn
   result.items = [merged, ...result.items.filter(item => item.kind !== "pizza")];
 }
 
+const FLAVOR_NOISE = new Set([
+  "familia",
+  "familias",
+  "grande",
+  "grandes",
+  "gigante",
+  "gigantes",
+  "media",
+  "medias",
+  "pequena",
+  "pequenas",
+  "broto",
+  "brotos",
+  "fatia",
+  "fatias",
+  "tamanho",
+  "inteira",
+  "inteiro",
+  "metade",
+  "meia",
+  "meio",
+  "borda",
+  "bordas",
+]);
+
+function userFlavorText(turns: AiTurn[]) {
+  return normalize(
+    turns
+      .filter(turn => turn.role === "user" && !turn.content.startsWith("Bebidas:"))
+      .map(turn => turn.content)
+      .join("\n"),
+  );
+}
+
+function flavorSaidTokens(said: string) {
+  return termTokens(said).filter(token => !FLAVOR_NOISE.has(token));
+}
+
+function citedMenuCode(said: string, code: number) {
+  const n = String(code);
+  if (new RegExp(`\\b(?:pizza|sabor|n|no|nr|num|numero|cardapio|codigo)\\s*0*${n}\\b`).test(said)) {
+    return true;
+  }
+  // "15", "12 e 15", "12/15" — número solto de sabor, não quantidade nem fatias.
+  for (const line of said.split("\n")) {
+    const compactLine = line.replace(/\b(?:pizza|sabor|e|ou|n|no|numero|cardapio)\b/g, " ");
+    if (!/^[\d\s/.,-]+$/.test(compactLine.trim())) continue;
+    if (new RegExp(`(?:^|[^0-9])0*${n}(?![0-9])`).test(` ${line} `)) return true;
+  }
+  return false;
+}
+
+function flavorChosenByNumber(product: Product, turns: AiTurn[]) {
+  const name = normalize(cleanFlavorName(product.name));
+  for (let index = 0; index < turns.length; index++) {
+    const turn = turns[index]!;
+    if (turn.role !== "assistant" || !turn.content.includes(CHOICE_MARKER)) continue;
+    const nextUser = turns.slice(index + 1).find(item => item.role === "user");
+    if (!nextUser) continue;
+    const pick = normalize(nextUser.content).match(/^(?:a|o)?\s*0*(\d{1,2})$/);
+    if (!pick) continue;
+    const listed = [...turn.content.matchAll(/\*\d{2}\*\s*-\s*\*([^*]+)\*/g)].map(item =>
+      normalize(item[1] ?? ""),
+    );
+    if (listed[Number(pick[1]) - 1] === name) return true;
+  }
+  return false;
+}
+
+function termCitedByUser(term: string, said: string, saidTokens: string[]) {
+  const tokens = termTokens(term).filter(token => token.length >= 3 && !FLAVOR_NOISE.has(token));
+  if (!tokens.length) {
+    const code = parseMenuCodeTerm(term);
+    return code != null && citedMenuCode(said, code);
+  }
+  return tokens.every(token => tokenInList(token, saidTokens));
+}
+
+function flavorNameCited(product: Product, saidTokens: string[]) {
+  const nameTokens = termTokens(cleanFlavorName(product.name)).filter(
+    token => token.length >= 3 && !FLAVOR_NOISE.has(token),
+  );
+  if (!nameTokens.length) return false;
+  if (nameTokens.every(token => tokenInList(token, saidTokens))) return true;
+  return nameTokens.some(token => token.length >= 5 && tokenInList(token, saidTokens));
+}
+
+function uniqueFlavorFromSaid(saidTokens: string[], catalog: Catalog) {
+  const phrases = new Set<string>();
+  for (const token of saidTokens) {
+    if (token.length >= 4) phrases.add(token);
+  }
+  for (let index = 0; index < saidTokens.length - 1; index++) {
+    phrases.add(`${saidTokens[index]} ${saidTokens[index + 1]}`);
+  }
+  const hits = new Map<string, Product>();
+  for (const phrase of phrases) {
+    const matches = flavorCandidates(phrase, catalog);
+    if (matches.length === 1) hits.set(matches[0]!.id, matches[0]!);
+  }
+  return hits.size === 1 ? [...hits.values()][0]! : null;
+}
+
+function flavorEvidenced(
+  product: Product,
+  term: string,
+  said: string,
+  saidTokens: string[],
+  turns: AiTurn[],
+  catalog: Catalog,
+) {
+  if (flavorChosenByNumber(product, turns)) return true;
+  if (flavorNameCited(product, saidTokens)) return true;
+  if (product.menuCode != null && citedMenuCode(said, product.menuCode)) return true;
+  if (term && termCitedByUser(term, said, saidTokens)) {
+    const matches = flavorCandidates(term, catalog);
+    if (!matches.length || matches.some(item => item.id === product.id)) return true;
+  }
+  const unique = uniqueFlavorFromSaid(saidTokens, catalog);
+  return Boolean(unique && unique.id === product.id);
+}
+
+/**
+ * A IA às vezes inventa um segundo sabor (ex.: "pizza familia nordestina"
+ * vira 1/2 Nordestina + 1/2 Lombinho). Mantém só sabor que o cliente citou.
+ */
+function dropUnsolicitedFlavors(result: AiResult, catalog: Catalog, turns: AiTurn[]) {
+  const said = userFlavorText(turns);
+  if (!said) return;
+  const saidTokens = flavorSaidTokens(said);
+
+  for (const item of result.items) {
+    if (item.kind !== "pizza" || !item.flavors.length) continue;
+    const keep: string[] = [];
+    const keepTerms: string[] = [];
+    item.flavors.forEach((key, index) => {
+      const product = catalog.pizzas.get(key);
+      const term = item.flavor_terms?.[index] ?? "";
+      if (!product) return;
+      if (!flavorEvidenced(product, term, said, saidTokens, turns, catalog)) return;
+      keep.push(key);
+      keepTerms.push(term);
+    });
+
+    if (!keep.length) {
+      const rescued = uniqueFlavorFromSaid(saidTokens, catalog);
+      const rescuedKey = rescued ? pizzaKeyForProduct(rescued, catalog) : null;
+      if (rescuedKey) {
+        item.flavors = [rescuedKey];
+        item.flavor_terms = [cleanFlavorName(rescued!.name)];
+        continue;
+      }
+    }
+
+    item.flavors = keep;
+    item.flavor_terms = keepTerms;
+  }
+
+  result.items = result.items.filter(item => item.kind !== "pizza" || item.flavors.length > 0);
+}
+
 /** Converte a resposta da IA em itens do carrinho (preço sempre do cadastro). */
 function toCartItems(result: AiResult, catalog: Catalog, turns: AiTurn[] = []) {
   const items: CartItem[] = [];
@@ -1477,8 +1640,10 @@ export async function interpretOrder(turns: AiTurn[]): Promise<AiOrderOutcome> {
   dropCrustPhantomPizzas(result, catalog, turns);
   rescueHouseFlavorFromTurns(result, catalog, storeName, turns);
   if (storeName) dropStoreNameFlavors(result, catalog, storeName);
+  dropUnsolicitedFlavors(result, catalog, turns);
   applySizeFollowUp(result, catalog, turns);
   applyDefaultCrust(result, catalog, turns);
+  enforceDrinkPackaging(result, catalog, turns);
   const { items, problems, choices } = toCartItems(result, catalog, turns);
   const codedNotFound = (result.not_found ?? [])
     .map(item => item.trim())
@@ -1526,8 +1691,11 @@ function drinksSystemPrompt(catalogText: string) {
     "- Leia TODA a conversa. Resposta curta ('2L', '2 L', 'lata', 'zero', 'coca') completa o que o cliente já disse. Ex.: disse 'coca cola' e depois '2 L' = Coca 2L do cardápio.",
     "- Nunca coloque tamanho/variante em not_found ('2 L', '2 litros', 'lata', 'zero').",
     "- Aceite erros de digitação e nomes aproximados ('coca 2l', 'coca zero 1l', 'guarana lata').",
-    "- Só pergunte o que ainda faltar. Se marca + tamanho já existem no cardápio, feche o item (não-zero, salvo se o cliente pediu zero).",
-    "- Se o cliente pedir algo vago ('um refri', 'uma coca') e houver várias opções, pergunte qual em 'question' (curta, simpática, sem códigos).",
+    "- Só feche o item quando a embalagem estiver CLARA: '1L', '1 LT', '1 litro', '2L', '2 litros', 'lata' ou '350ml'.",
+    "- 'lt'/'litro'/'litros' SEM número (ex.: 'GUARANÁ LITRO', 'guarana lt') NÃO é tamanho. Pergunte a embalagem.",
+    "- Marca sem embalagem ('guaraná', 'uma coca') e houver mais de uma embalagem no cardápio: pergunte qual (ex.: 1 LT, 2 LT ou Lata). Não escolha 1 LT sozinho.",
+    "- Não-zero, salvo se o cliente pediu zero. Se ainda faltar a embalagem, pergunte em 'question' (curta, simpática, sem códigos) e deixe items vazio.",
+    "- Se o cliente pedir algo vago ('um refri') e houver várias opções, pergunte qual em 'question' (curta, simpática, sem códigos).",
     "- Bebidas que não existem no cardápio vão em not_found (texto curto como o cliente escreveu).",
     "- answer=null, menu_requested=false, fulfillment=null, address=null, payment=null, flavor_terms=[], fee_question=false, fee_neighborhood=null, hours_question=false.",
     "",
@@ -1541,9 +1709,11 @@ function compactDrink(text: string) {
 }
 
 function isDrinkSizeOnly(value: string) {
-  const spaced = normalize(value).replace(/(\d)\s+l(itros?)?\b/g, "$1l");
+  const spaced = normalize(value)
+    .replace(/(\d)\s*lt\b/g, "$1l")
+    .replace(/(\d)\s+l(itros?)?\b/g, "$1l");
   const compact = compactDrink(spaced);
-  return /^(2l|2lt|2litros?|1l|1lt|1litro|350ml|lata|zero)$/.test(compact);
+  return /^(2l|2lt|2litros?|1l|1lt|1litro|350ml|lata|zero|lt|litro|litros)$/.test(compact);
 }
 
 function drinkBrandKey(said: string) {
@@ -1566,14 +1736,161 @@ function drinkBrandKey(said: string) {
 }
 
 function drinkSizeHints(said: string) {
-  const spaced = normalize(said).replace(/(\d)\s+l(itros?)?\b/g, "$1l");
+  const spaced = normalize(said)
+    .replace(/(\d)\s*lt\b/g, "$1l")
+    .replace(/(\d)\s+l(itros?)?\b/g, "$1l");
   const compact = compactDrink(spaced);
   return {
-    twoL: /2l/.test(compact) || /\b2\s*litros?\b/.test(spaced),
-    oneL: (/1l/.test(compact) || /\b1\s*litro\b/.test(spaced)) && !/2l/.test(compact),
+    twoL: /(?:^|[^0-9])2l/.test(compact) || /\b2\s*litros?\b/.test(spaced),
+    oneL: (/(?:^|[^0-9])1l/.test(compact) || /\b1\s*litro\b/.test(spaced)) && !/(?:^|[^0-9])2l/.test(compact),
     can: /\blata\b/.test(spaced) || /350ml/.test(compact),
     zero: /\bzero\b/.test(spaced),
   };
+}
+
+type DrinkPack = "2l" | "1l" | "lata";
+
+function drinkPackOf(name: string): DrinkPack | null {
+  const spaced = normalize(name);
+  const compact = compactDrink(spaced);
+  if (/(?:^|[^0-9])2l/.test(compact)) return "2l";
+  if (/(?:^|[^0-9])1l/.test(compact)) return "1l";
+  if (/\blata\b/.test(spaced) || /350/.test(compact)) return "lata";
+  return null;
+}
+
+function explicitDrinkPack(said: string): DrinkPack | null {
+  const size = drinkSizeHints(said);
+  if (size.twoL) return "2l";
+  if (size.oneL) return "1l";
+  if (size.can) return "lata";
+  return null;
+}
+
+function drinkPackLabel(pack: DrinkPack) {
+  if (pack === "2l") return "2 LT";
+  if (pack === "1l") return "1 LT";
+  return "Lata";
+}
+
+function drinkBrandLabel(name: string) {
+  const cleaned = name
+    .replace(/\b(zero|lata|garrafa)\b/gi, " ")
+    .replace(/\b\d+([.,]\d+)?\s*(ml|lt|l|litros?)?\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || name;
+}
+
+function drinkTurnText(turn: AiTurn) {
+  return turn.content.replace(/^(bebida|bebidas)\s*:\s*/i, "");
+}
+
+/** Marca da bebida mais recente citada pelo cliente. */
+function latestDrinkBrand(turns: AiTurn[]) {
+  const users = turns.filter(turn => turn.role === "user");
+  for (let index = users.length - 1; index >= 0; index--) {
+    const brand = drinkBrandKey(drinkTurnText(users[index]!));
+    if (brand) return brand;
+  }
+  return null;
+}
+
+/**
+ * Texto da bebida desta marca: a mensagem que citou a marca e as respostas
+ * seguintes de embalagem ("lata", "1 litro"). Não mistura com outra bebida do pedido.
+ */
+function drinkPackSaid(turns: AiTurn[], brand: string) {
+  const users = turns.filter(turn => turn.role === "user").map(drinkTurnText);
+  let brandSeen = false;
+  const parts: string[] = [];
+  for (const text of users) {
+    const mentioned = drinkBrandKey(text);
+    if (mentioned === brand) {
+      brandSeen = true;
+      parts.push(text);
+      continue;
+    }
+    if (mentioned && mentioned !== brand) continue;
+    if (
+      brandSeen &&
+      (isDrinkSizeOnly(text) ||
+        Boolean(explicitDrinkPack(text)) ||
+        /\b(lt|litro|litros|lata|garrafa)\b/.test(normalize(text)))
+    ) {
+      parts.push(text);
+    }
+  }
+  return parts.join(" ");
+}
+
+function drinkFamily(catalog: Catalog, brand: string, wantsZero: boolean) {
+  return [...catalog.products.values()].filter(product => {
+    if (drinkBrandKey(product.name) !== brand) return false;
+    const isZero = /\bzero\b/.test(normalize(product.name));
+    return wantsZero ? isZero : !isZero;
+  });
+}
+
+function drinkPackagingQuestion(brandLabel: string, packs: DrinkPack[]) {
+  const labels = packs.map(pack => `*${drinkPackLabel(pack)}*`);
+  const list =
+    labels.length <= 1
+      ? labels[0] ?? "*1 LT* ou *Lata*"
+      : `${labels.slice(0, -1).join(", ")} ou ${labels[labels.length - 1]}`;
+  return `Qual embalagem do *${brandLabel}* você prefere: ${list}?`;
+}
+
+/**
+ * "guaraná" / "GUARANÁ LITRO" / "lt" sem número não fecham a bebida
+ * quando a marca tem mais de uma embalagem (1 LT, 2 LT, lata).
+ */
+function enforceDrinkPackaging(result: AiResult, catalog: Catalog, turns: AiTurn[]) {
+  const selected = result.items
+    .filter(item => item.kind === "product" && item.product)
+    .map(item => ({ item, product: catalog.products.get(item.product!) }))
+    .filter((entry): entry is { item: AiItem; product: Product } => Boolean(entry.product));
+
+  const brands = new Set<string>();
+  const saidBrand = latestDrinkBrand(turns);
+  if (saidBrand) brands.add(saidBrand);
+  for (const entry of selected) {
+    const brand = drinkBrandKey(entry.product.name);
+    if (brand) brands.add(brand);
+  }
+
+  for (const brand of brands) {
+    const packSaid = drinkPackSaid(turns, brand);
+    const explicit = explicitDrinkPack(packSaid);
+    const wantsZero = /\bzero\b/.test(normalize(packSaid));
+    const family = drinkFamily(catalog, brand, wantsZero);
+    const packs = [...new Set(family.map(product => drinkPackOf(product.name)).filter((pack): pack is DrinkPack => Boolean(pack)))];
+    if (packs.length < 2) continue;
+
+    const brandItems = selected.filter(entry => drinkBrandKey(entry.product.name) === brand);
+    if (explicit) {
+      const matches = family.filter(product => drinkPackOf(product.name) === explicit);
+      if (matches.length === 1 && brandItems.length) {
+        const key = [...catalog.products.entries()].find(([, product]) => product.id === matches[0]!.id)?.[0];
+        if (key) {
+          for (const entry of brandItems) entry.item.product = key;
+        }
+      }
+      continue;
+    }
+
+    // Só pergunta a marca que o cliente acabou de pedir, ou a que a IA fechou sem embalagem.
+    if (!brandItems.length && brand !== saidBrand) continue;
+    if (!brandItems.length && !saidBrand) continue;
+    result.items = result.items.filter(item => {
+      if (item.kind !== "product" || !item.product) return true;
+      const product = catalog.products.get(item.product);
+      return !product || drinkBrandKey(product.name) !== brand;
+    });
+    const labelSource = family[0]?.name ?? brand;
+    result.question = drinkPackagingQuestion(drinkBrandLabel(labelSource), packs);
+    return;
+  }
 }
 
 function scoreDrinkProduct(
@@ -1594,11 +1911,8 @@ function scoreDrinkProduct(
 
 /** Junta 'coca' + '2 L' no item certo do cardápio quando a IA trata o tamanho como produto novo. */
 function resolveDrinkFollowUp(result: AiResult, catalog: Catalog, turns: AiTurn[]) {
-  const said = turns
-    .filter(turn => turn.role === "user")
-    .map(turn => turn.content.replace(/^(bebida|bebidas)\s*:\s*/i, ""))
-    .join(" ");
-  const brand = drinkBrandKey(said);
+  const brand = latestDrinkBrand(turns);
+  const said = brand ? drinkPackSaid(turns, brand) : "";
   const size = drinkSizeHints(said);
   if (!brand || !(size.twoL || size.oneL || size.can || size.zero)) return;
 
@@ -1657,6 +1971,7 @@ export async function interpretDrinks(
   }
 
   resolveDrinkFollowUp(result, catalog, history);
+  enforceDrinkPackaging(result, catalog, history);
   result.not_found = (result.not_found ?? []).filter(item => !isDrinkSizeOnly(item));
 
   const { items, problems } = toCartItems(
@@ -1673,9 +1988,9 @@ export async function interpretDrinks(
           ? "Qual bebida de *1 litro* você gostaria?"
           : drinkSizeHints(lastUser).can
             ? "Qual bebida em *lata* você gostaria?"
-            : "Qual bebida você gostaria?"
+            : "Qual bebida, e em qual embalagem (*1 LT*, *2 LT* ou *Lata*)?"
       : undefined;
-  const question = problems[0] ?? (result.question?.trim() || sizeQuestion);
+  const question = result.question?.trim() || problems[0] || sizeQuestion;
   const extras: AiOutcomeExtras = { notFound, menuRequested: false, hints: {} };
 
   if (question) return { status: "question", question, items, ...extras };
