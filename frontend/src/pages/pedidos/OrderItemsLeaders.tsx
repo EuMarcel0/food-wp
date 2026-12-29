@@ -1,9 +1,9 @@
-import { addonLabel, crustLabel, formatBRL } from "../../lib/format";
+import { addonLabel, crustLabel, formatBRL, formatKitchenItemName } from "../../lib/format";
 import type { OrderItem } from "../../types";
 
 function itemLine(item: OrderItem) {
   const notes = item.notes ? ` (obs.: ${item.notes})` : "";
-  return `${item.quantity}x ${item.name}${notes} - ${formatBRL(item.unitPriceCents)}`;
+  return `${item.quantity}x ${formatKitchenItemName(item.name)}${notes} - ${formatBRL(item.unitPriceCents)}`;
 }
 
 export function OrderItemsLeaders({ items }: { items: OrderItem[] }) {

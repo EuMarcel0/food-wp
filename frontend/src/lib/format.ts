@@ -5,6 +5,37 @@ export function formatBRL(cents: number) {
   return formatReais(cents / 100);
 }
 
+const SIZE_TAIL = /\s+((?:P|M|G|F)\s*-\s*\d+\s*Fatias)\s*$/i;
+
+/** Comanda: pizza com 2+ sabores usa "Pizza {tamanho}" e lista as frações uma vez só. */
+export function formatKitchenItemName(name: string) {
+  const raw = String(name ?? "").trim();
+  const sep = " — ";
+  const at = raw.indexOf(sep);
+  if (at < 0) return raw;
+  const title = raw.slice(0, at).trim();
+  const detail = raw.slice(at + sep.length).trim();
+  if (!title || !detail) return raw;
+
+  const flavorPart = detail.split(" · ")[0]?.trim() ?? "";
+  const multi = /(?:^|\s)1\/[2-9]\s/.test(flavorPart) && flavorPart.includes("+");
+  if (multi) {
+    const size = title.match(SIZE_TAIL)?.[1]?.replace(/\s+/g, " ").trim() ?? "";
+    const pizzaTitle = size ? `Pizza ${size}` : /^pizza\b/i.test(title) ? title : "Pizza";
+    return `${pizzaTitle} — ${detail}`;
+  }
+
+  if (
+    flavorPart &&
+    !flavorPart.includes("+") &&
+    title.toLowerCase().startsWith(flavorPart.toLowerCase()) &&
+    detail === flavorPart
+  ) {
+    return title;
+  }
+  return raw;
+}
+
 const ADDON_GROUP_ID = "__addon__";
 const CRUST_GROUP_ID = "__crust__";
 

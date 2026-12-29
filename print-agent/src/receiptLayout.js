@@ -5,6 +5,7 @@ import {
   formatBRL,
   formatCnpj,
   formatDate,
+  formatKitchenItemName,
   formatPhone,
 } from "./receipt.js";
 
@@ -81,7 +82,7 @@ export function buildReceiptLayout(input) {
     const quantity = Number(item.quantity) || 1;
     const fullUnit = Number(item.unitPriceCents) || 0;
     const unit = baseUnitPriceCents(fullUnit, item.extras);
-    rows.push(row("T", { bold: true, text: `${quantity}x ${item.name || "Item"}`, after: 2 }));
+    rows.push(row("T", { bold: true, text: `${quantity}x ${formatKitchenItemName(item.name) || "Item"}`, after: 2 }));
     rows.push(row("L", { text: `(un ${formatBRL(unit)})`, right: formatBRL(quantity * fullUnit), after: 2 }));
     const crust = crustNames(item.extras);
     const extras = [

@@ -13,6 +13,7 @@ import {
   statusActionLabel,
   formatBRL,
   formatDate,
+  formatKitchenItemName,
   addonLabel,
   baseUnitPriceCents,
   crustLabel,
@@ -150,7 +151,7 @@ export function OrderCard({
             return (
               <li key={item.id ?? `${item.name}-${index}`}>
                 <span>
-                  {`${item.quantity}x ${item.name}`}
+                  {`${item.quantity}x ${formatKitchenItemName(item.name)}`}
                   {item.notes ? ` (obs.: ${item.notes})` : ""}
                   {` - ${formatBRL(baseUnitPriceCents(item.unitPriceCents, item.extras))}`}
                   {crust ? (

@@ -50,6 +50,7 @@ import {
   ADDON_GROUP_ID,
   CRUST_GROUP_ID,
   assembledName,
+  formatKitchenItemName,
   addonLabel,
   addonOptionLabel,
   baseUnitPriceCents,
@@ -494,7 +495,7 @@ function itemHeading(
   opts?: { withQuantity?: boolean; withUnitPrice?: boolean }
 ) {
   // Nome montável: "Pizza F - Família — 1/2 Cangaceiro + 1/2 Calabresa"
-  const raw = item.name.trim();
+  const raw = formatKitchenItemName(item.name);
   const sep = " — ";
   const sepAt = raw.indexOf(sep);
   const title = sepAt >= 0 ? raw.slice(0, sepAt).trim() : raw;
@@ -757,7 +758,7 @@ function wantsCrustOnAll(text: string) {
 }
 
 function crustAskItemLabel(item: CartItem) {
-  const name = item.name.replace(/\s+—\s+R\$.*$/i, "").trim();
+  const name = formatKitchenItemName(item.name).replace(/\s+—\s+R\$.*$/i, "").trim();
   return `${item.quantity > 1 ? `${item.quantity}x ` : ""}${name}`;
 }
 
@@ -1229,7 +1230,7 @@ async function resumeCurrentStep(
         await showAiCartOptions(to, store, context, hint || "✅ Continue seu pedido");
         return;
       }
-      await askAddons(to, { ...product, name: item.name }, item.extras, context.addonOffset ?? 0, true);
+      await askAddons(to, { ...product, name: formatKitchenItemName(item.name) }, item.extras, context.addonOffset ?? 0, true);
       return;
     }
     case "awaiting_neighborhood":
@@ -1392,7 +1393,7 @@ async function askAiAddonQuestion(to: string, context: ConversationContext, more
   const body = more
     ? "🧀 Quer colocar adicional em *outro item*?"
     : eligible.length === 1
-      ? `🧀 Deseja colocar algum *adicional* na *${eligible[0].item.name}*?`
+      ? `🧀 Deseja colocar algum *adicional* na *${formatKitchenItemName(eligible[0].item.name)}*?`
       : "🧀 Deseja colocar algum *adicional* no pedido?";
   await sendButtons(to, body, [
     { id: "choose_addon", title: "Sim" },
@@ -1408,8 +1409,8 @@ async function askAiAddonItemPick(to: string, context: ConversationContext) {
       rows: [
         ...eligible.slice(0, 9).map(({ index, item }) => ({
           id: `aiitem:${index}`,
-          title: `${index + 1}. ${item.name}`,
-          description: `${item.quantity}x ${item.name}`
+          title: `${index + 1}. ${formatKitchenItemName(item.name)}`,
+          description: `${item.quantity}x ${formatKitchenItemName(item.name)}`
         })),
         { id: "skip_addon", title: "Nenhum", description: "Seguir sem adicional" }
       ]
@@ -4238,7 +4239,7 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
       context.aiStepIndex = index;
       context.addonOffset = 0;
       await persist("awaiting_ai_addon", context);
-      const label = { ...target.product, name: target.item.name };
+      const label = { ...target.product, name: formatKitchenItemName(target.item.name) };
       if (await askAddons(input.from, label, target.item.extras, 0, true)) await goToNote();
     };
 
@@ -4295,7 +4296,7 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
       await goToNote();
       return;
     }
-    const label = { ...product, name: item.name };
+    const label = { ...product, name: formatKitchenItemName(item.name) };
     const drafts = item.extras ?? [];
     // Terminou este item: com vários itens, oferece adicional em outro; senão vai para a observação.
     const nextItem = async () => {
@@ -4352,7 +4353,7 @@ export async function handleIncomingMessage(input: IncomingMessageInput) {
       return;
     }
     await persist("awaiting_ai_addon", context);
-    await askAddons(input.from, { ...product, name: item.name }, item.extras, 0, false);
+    await askAddons(input.from, { ...product, name: formatKitchenItemName(item.name) }, item.extras, 0, false);
     return;
   }
 

@@ -396,7 +396,46 @@ export type AssembledParts = {
   /** Ex.: "1/2 Cangaceiro + 1/2 Calabresa" */
   flavors: string;
   extras: string[];
+  flavorCount: number;
+  isPizza: boolean;
 };
+
+const SIZE_TAIL = /\s+((?:P|M|G|F)\s*-\s*\d+\s*Fatias)\s*$/i;
+
+/**
+ * Comanda/carrinho: pizza com 2+ sabores não repete o 1º sabor no título.
+ * "Quatro Queijos F - 12 Fatias — 1/2 Quatro Queijos + 1/2 Calabresa"
+ * → "Pizza F - 12 Fatias — 1/2 Quatro Queijos + 1/2 Calabresa"
+ * Pizza inteira permanece "Quatro Queijos F - 12 Fatias".
+ */
+export function formatKitchenItemName(name: string) {
+  const raw = String(name ?? "").trim();
+  const sep = " — ";
+  const at = raw.indexOf(sep);
+  if (at < 0) return raw;
+  const title = raw.slice(0, at).trim();
+  const detail = raw.slice(at + sep.length).trim();
+  if (!title || !detail) return raw;
+
+  const flavorPart = detail.split(" · ")[0]?.trim() ?? "";
+  const multi = /(?:^|\s)1\/[2-9]\s/.test(flavorPart) && flavorPart.includes("+");
+  if (multi) {
+    const size = title.match(SIZE_TAIL)?.[1]?.replace(/\s+/g, " ").trim() ?? "";
+    const pizzaTitle = size ? `Pizza ${size}` : /^pizza\b/i.test(title) ? title : "Pizza";
+    return `${pizzaTitle} — ${detail}`;
+  }
+
+  // Sabor único repetido: "Cangaceira P - 4 Fatias — Cangaceira" → só o título.
+  if (
+    flavorPart &&
+    !flavorPart.includes("+") &&
+    title.toLowerCase().startsWith(flavorPart.toLowerCase()) &&
+    detail === flavorPart
+  ) {
+    return title;
+  }
+  return raw;
+}
 
 export function assembledParts(
   product: Product,
@@ -448,21 +487,32 @@ export function assembledParts(
     usedCatalogFlavors = true;
   }
 
-  const kind = productBaseLabel(product.name);
-  const title =
-    [kind, sizeName].filter(Boolean).join(" ").trim() || product.name.trim();
-  const flavors = formatFlavorShares(
+  const shareNames = (
     usedCatalogFlavors
       ? resolveFlavorShareNames(cleanFlavorName(product.name), flavorNames.map(cleanFlavorName))
-      : flavorNames.map(cleanFlavorName),
-  );
+      : flavorNames.map(cleanFlavorName)
+  ).filter(Boolean);
+  const flavors = formatFlavorShares(shareNames);
+  const isPizza = Boolean(product.pizzaKind) || Boolean(size.group && isSizeGroup(size.group));
 
-  return { title, flavors, extras: otherParts };
+  let title: string;
+  if (isPizza && shareNames.length >= 2) {
+    title = ["Pizza", sizeName].filter(Boolean).join(" ").trim() || "Pizza";
+  } else if (isPizza && shareNames.length === 1) {
+    title = [shareNames[0], sizeName].filter(Boolean).join(" ").trim() || product.name.trim();
+  } else {
+    const kind = productBaseLabel(product.name);
+    title = [kind, sizeName].filter(Boolean).join(" ").trim() || product.name.trim();
+  }
+
+  return { title, flavors, extras: otherParts, flavorCount: shareNames.length, isPizza };
 }
 
 export function assembledName(product: Product, selections: CartSelection[]) {
-  const { title, flavors, extras } = assembledParts(product, selections);
-  const detail = [flavors, ...extras].filter(Boolean).join(" · ");
+  const { title, flavors, extras, flavorCount, isPizza } = assembledParts(product, selections);
+  // Pizza inteira: o sabor já está no título — não repetir depois do travessão.
+  const flavorDetail = isPizza && flavorCount <= 1 ? "" : flavors;
+  const detail = [flavorDetail, ...extras].filter(Boolean).join(" · ");
   if (detail) return `${title} — ${detail}`;
   return title;
 }

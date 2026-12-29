@@ -8,6 +8,7 @@ import {
   formatBRL,
   formatCnpj,
   formatPhoneDisplay,
+  formatKitchenItemName,
   formatReceiptDate
 } from "../../lib/format";
 import type { Order, Store } from "../../types";
@@ -210,7 +211,7 @@ export function ReceiptTicket({ order, store }: { order: Order; store?: Store })
                 style={{ marginBottom: 10 }}
               >
                 <div style={{ fontWeight: 700, marginBottom: 2 }}>
-                  {item.quantity}x {item.name}
+                  {item.quantity}x {formatKitchenItemName(item.name)}
                 </div>
                 <Line
                   left={`(un ${unit})`}
